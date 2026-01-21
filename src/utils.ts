@@ -47,3 +47,25 @@ export async function resolveImportPath(
 
     return null;
 }
+
+export async function runConcurrent<T>(
+    items: T[],
+    concurrency: number,
+    fn: (item: T) => Promise<void>
+): Promise<void> {
+    const queue = [...items];
+    const workers = [];
+
+    for (let i = 0; i < concurrency; i++) {
+        workers.push(
+            (async () => {
+                while (queue.length > 0) {
+                    const item = queue.shift();
+                    if (item) await fn(item);
+                }
+            })()
+        );
+    }
+
+    await Promise.all(workers);
+}

@@ -2,6 +2,7 @@ import fs from 'fs-extra';
 import path from 'path';
 import { execSync } from 'child_process';
 import chalk from 'chalk';
+import { detectPackageManager } from './packageManager';
 
 export interface PackageInstallResult {
     success: boolean;
@@ -145,21 +146,25 @@ export async function installPackages(
     await fs.writeJson(outputPackageJsonPath, newPackageJson, { spaces: 2 });
     console.log(chalk.green(`   ✓ Created package.json with ${Object.keys(dependencies).length} dependencies`));
 
-    // 5. Run npm install
-    console.log(chalk.cyan('   Running npm install...'));
+    // 5. Detect and Run Package Manager
+    const pmInfo = await detectPackageManager(projectRoot);
+    console.log(chalk.cyan(`   Detected Package Manager: ${pmInfo.name}`));
+    console.log(chalk.cyan(`   Running ${pmInfo.installCommand}...`));
+
     try {
-        execSync('npm install', {
+        execSync(pmInfo.installCommand, {
             cwd: outputDir,
             stdio: 'pipe',
             timeout: 300000, // 5 minute timeout
         });
-        console.log(chalk.green('   ✓ npm install completed successfully'));
+        console.log(chalk.green(`   ✓ ${pmInfo.name} install completed successfully`));
     } catch (e: any) {
         result.success = false;
         const errorMessage = e.stderr?.toString() || e.message || 'Unknown error';
         result.errors.push(errorMessage);
-        console.error(chalk.red(`   ✗ npm install failed: ${errorMessage.slice(0, 200)}`));
+        console.error(chalk.red(`   ✗ ${pmInfo.name} install failed: ${errorMessage.slice(0, 200)}`));
     }
 
     return result;
 }
+

@@ -108,11 +108,12 @@ export async function rewriteImports(
     fileMap: Map<string, string>,
     config: ProjectConfig,
     outputDir: string // Added outputDir for lazy vendoring
-): Promise<void> {
+): Promise<string[]> {
     let totalRewrites = 0;
     let lazyVendoredCount = 0;
     let unresolvedImports: string[] = [];
     let aliasNotRewritten: string[] = [];
+    const addedDependencies: Set<string> = new Set();
 
     // We iterate over a snapshot of keys because we might add to fileMap during iteration!
     // Actually, we iterate over the files present in outputDir mostly, or fileMap entries.
@@ -147,13 +148,55 @@ export async function rewriteImports(
 
         let modified = false;
         const nodesToUpdate: { value: string, node: any }[] = [];
+        let usesJSX = false;
+        let hasReactImport = false;
+        let linkComponentName: string | null = null;
+        const serverPropsToRemove: any[] = [];
 
         traverse(ast, {
-            ImportDeclaration({ node }: { node: any }) {
+            ImportDeclaration(path: any) {
+                const node = path.node;
                 nodesToUpdate.push({ value: node.source.value, node: node.source });
+                if (node.source.value === 'react') {
+                    // Check if default import or namespace import exists
+                    for (const specifier of node.specifiers) {
+                        if (specifier.type === 'ImportDefaultSpecifier' && specifier.local.name === 'React') {
+                            hasReactImport = true;
+                        } else if (specifier.type === 'ImportNamespaceSpecifier' && specifier.local.name === 'React') {
+                            hasReactImport = true;
+                        }
+                    }
+                }
+                // Handle next/link
+                if (node.source.value === 'next/link') {
+                    node.source.value = 'react-router-dom';
+                    addedDependencies.add('react-router-dom');
+                    modified = true;
+                    // Find the local name for Link
+                    for (const specifier of node.specifiers) {
+                        if (specifier.type === 'ImportDefaultSpecifier') {
+                            linkComponentName = specifier.local.name;
+                        }
+                    }
+                }
             },
-            ExportNamedDeclaration({ node }: { node: any }) {
+            ExportNamedDeclaration(path: any) {
+                const node = path.node;
                 if (node.source) nodesToUpdate.push({ value: node.source.value, node: node.source });
+
+                // Remove getServerSideProps / getStaticProps
+                if (node.declaration && node.declaration.type === 'FunctionDeclaration') {
+                    const name = node.declaration.id.name;
+                    if (['getServerSideProps', 'getStaticProps', 'getStaticPaths'].includes(name)) {
+                        serverPropsToRemove.push(path);
+                    }
+                } else if (node.declaration && node.declaration.type === 'VariableDeclaration') {
+                    for (const decl of node.declaration.declarations) {
+                        if (decl.id.name && ['getServerSideProps', 'getStaticProps', 'getStaticPaths'].includes(decl.id.name)) {
+                            serverPropsToRemove.push(path);
+                        }
+                    }
+                }
             },
             ExportAllDeclaration({ node }: { node: any }) {
                 nodesToUpdate.push({ value: node.source.value, node: node.source });
@@ -165,8 +208,57 @@ export async function rewriteImports(
                         nodesToUpdate.push({ value: arg.value, node: arg });
                     }
                 }
+            },
+            JSXElement({ node }: { node: any }) {
+                usesJSX = true;
+
+                // Rewrite <Link href="..."> to <Link to="...">
+                if (linkComponentName && node.openingElement.name.name === linkComponentName) {
+                    for (const attr of node.openingElement.attributes) {
+                        if (attr.name && attr.name.name === 'href') {
+                            attr.name.name = 'to';
+                            modified = true;
+                        }
+                    }
+                }
+            },
+            JSXFragment() {
+                usesJSX = true;
             }
         });
+
+        // Remove Server Side Props
+        if (serverPropsToRemove.length > 0) {
+            for (const p of serverPropsToRemove) {
+                p.remove();
+            }
+            modified = true;
+            console.log(chalk.yellow(`  ⚠ Removed server-side props from ${path.basename(destAbs)}`));
+        }
+
+        if (usesJSX && !hasReactImport) {
+            // Inject `import React from 'react';`
+            const reactImport = {
+                type: 'ImportDeclaration',
+                specifiers: [
+                    {
+                        type: 'ImportDefaultSpecifier',
+                        local: {
+                            type: 'Identifier',
+                            name: 'React'
+                        }
+                    }
+                ],
+                source: {
+                    type: 'StringLiteral',
+                    value: 'react'
+                }
+            };
+            (ast as any).program.body.unshift(reactImport);
+            modified = true;
+            console.log(chalk.blue(`  ℹ Injected 'import React from "react"' into ${path.basename(destAbs)}`));
+        }
+
 
         for (const item of nodesToUpdate) {
             const originalImport = item.value;
@@ -243,4 +335,6 @@ export async function rewriteImports(
         console.log(chalk.red(`\n❌ ${aliasNotRewritten.length} CRITICAL: Alias imports could NOT be resolved (even with scan):`));
         aliasNotRewritten.forEach(imp => console.log(chalk.red(`  - ${imp}`)));
     }
+
+    return Array.from(addedDependencies);
 }

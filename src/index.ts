@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import path from 'path';
 import fs from 'fs-extra';
 import chalk from 'chalk';
+import prompts from 'prompts';
 
 import { analyzeProject } from './analyzeProject';
 import { buildImportGraph } from './buildImportGraph';
@@ -13,143 +14,219 @@ import { extractEnvVars } from './safetyChecks';
 import { validateBuild } from './validateBuild';
 import { generateReport } from './generateReport';
 import { installPackages } from './installPackages';
+import { loadConfig } from './config';
+import { Logger } from './logger';
+import { runConcurrent } from './utils';
 
 const program = new Command();
 
 program
     .name('migrate-feature')
     .description('Extract a self-contained microfrontend feature from a monorepo')
-    .requiredOption('-i, --input <path>', 'Path to the feature directory (e.g., src/features/Dashboard)')
-    .requiredOption('-o, --output <path>', 'Output directory for the microfrontend')
-    .option('--project-root <path>', 'Root of the monorepo (default: current dir)', process.cwd())
-    .option('--skip-install', 'Skip automatic NPM package installation', false)
+    .version('1.1.0');
+
+program
+    .command('init')
+    .description('Initialize a configuration file')
+    .action(async () => {
+        const response = await prompts([
+            {
+                type: 'text',
+                name: 'input',
+                message: 'Where is your feature located? (e.g., src/features/Dashboard)',
+            },
+            {
+                type: 'text',
+                name: 'output',
+                message: 'Where should the microfrontend be created?',
+            },
+            {
+                type: 'text',
+                name: 'projectRoot',
+                message: 'What is the project root?',
+                initial: process.cwd()
+            }
+        ]);
+
+        const configContent = `module.exports = {
+    input: '${response.input}',
+    output: '${response.output}',
+    projectRoot: '${response.projectRoot}',
+};
+`;
+        await fs.writeFile('migrate.config.js', configContent);
+        console.log(chalk.green('✅ migrate.config.js created!'));
+    });
+
+program
+    .command('run', { isDefault: true })
+    .description('Run the migration')
+    .option('-i, --input <path>', 'Path to the feature directory')
+    .option('-o, --output <path>', 'Output directory for the microfrontend')
+    .option('--project-root <path>', 'Root of the monorepo')
+    .option('--skip-install', 'Skip automatic NPM package installation')
+    .option('--verbose', 'Show verbose output')
     .action(async (options) => {
-        const featureDir = path.resolve(options.input);
-        const outputDir = path.resolve(options.output);
-        const projectRoot = path.resolve(options.projectRoot);
+        const logger = new Logger(options.verbose);
 
-        console.log(chalk.blue(`🚀 Starting migration for: ${featureDir}`));
-        console.log(chalk.gray(`   Project Root: ${projectRoot}`));
-        console.log(chalk.gray(`   Output: ${outputDir}`));
+        // 1. Load Config
+        const config = await loadConfig();
 
-        // 1. Analyze
-        console.log(chalk.yellow('\nPhase 1: Analyzing Project...'));
-        const config = await analyzeProject(projectRoot);
-        if (config.framework !== 'unknown') {
-            console.log(chalk.green(`   Detected Framework: ${config.framework}`));
+        // 2. Merge options
+        const input = options.input || config.input;
+        const output = options.output || config.output;
+        const projectRootRaw = options.projectRoot || config.projectRoot || process.cwd();
+        const skipInstall = options.skipInstall ?? config.skipInstall ?? false;
+
+        // 3. Interactive prompt if missing args
+        let featureDirStr = input;
+        let outputDirStr = output;
+
+        if (!featureDirStr || !outputDirStr) {
+            logger.info('Missing arguments, entering interactive mode...');
+            const response = await prompts([
+                {
+                    type: input ? null : 'text',
+                    name: 'input',
+                    message: 'Path to the feature directory:',
+                },
+                {
+                    type: output ? null : 'text',
+                    name: 'output',
+                    message: 'Output directory:',
+                }
+            ]);
+
+            if (!featureDirStr) featureDirStr = response.input;
+            if (!outputDirStr) outputDirStr = response.output;
         }
-        console.log(chalk.cyan(`   Aliases found: ${Object.keys(config.aliases).length}`));
 
-        // 2. Build Complete Dependency Graph
-        console.log(chalk.yellow('\nPhase 2: Building Complete Dependency Graph...'));
-        console.log(chalk.gray('   This will recursively scan ALL imports until no new files are found...'));
-
-        const glob = require('glob');
-        const featureFiles = glob.sync(`${featureDir}/**/*.{ts,tsx,js,jsx}`);
-
-        if (featureFiles.length === 0) {
-            console.error(chalk.red('❌ No source files found in input directory!'));
+        if (!featureDirStr || !outputDirStr) {
+            logger.fail('Input and Output are required.');
             process.exit(1);
         }
 
-        console.log(chalk.cyan(`   Starting with ${featureFiles.length} feature files`));
+        const featureDir = path.resolve(featureDirStr);
+        const outputDir = path.resolve(outputDirStr);
+        const projectRoot = path.resolve(projectRootRaw);
 
-        // Build ONE complete graph from all entry points
-        let completeGraph: any = {};
-        let totalFilesScanned = 0;
+        console.log(chalk.cyan(`\n🚀 Starting migration`));
+        console.log(chalk.gray(`   Feature: ${featureDir}`));
+        console.log(chalk.gray(`   Output:  ${outputDir}`));
 
-        for (const file of featureFiles) {
-            const g = await buildImportGraph(file, config);
-            // Merge graphs
-            for (const [key, value] of Object.entries(g)) {
-                if (!completeGraph[key]) {
-                    completeGraph[key] = value;
-                    totalFilesScanned++;
+        try {
+            // 1. Analyze
+            logger.start('Analyzing Project...');
+            const projectConfig = await analyzeProject(projectRoot);
+            logger.succeed(`Analyzed Project (${projectConfig.framework})`);
+
+
+            // 2. Build Graph
+            logger.start('Building Dependency Graph...');
+            const glob = require('glob');
+            const featureFiles = glob.sync(`${featureDir}/**/*.{ts,tsx,js,jsx}`);
+
+            if (featureFiles.length === 0) {
+                logger.fail('No source files found in input directory!');
+                process.exit(1);
+            }
+
+            let completeGraph: any = {};
+            let totalFilesScanned = 0;
+
+            await runConcurrent(featureFiles, 10, async (file: any) => {
+                const g = await buildImportGraph(file, projectConfig);
+                for (const [key, value] of Object.entries(g)) {
+                    if (!completeGraph[key]) {
+                        completeGraph[key] = value;
+                        totalFilesScanned++;
+                    }
                 }
+            });
+            logger.succeed(`Built Graph (${totalFilesScanned} files)`);
+
+            // 3. Classify
+            logger.start('Classifying Dependencies...');
+            const classification = classifyImports(completeGraph, featureDir, projectConfig);
+            logger.succeed(`Classified (Local: ${classification.local.size}, Vendor: ${classification.vendor.size}, NPM: ${classification.npm.size})`);
+
+            if (classification.blocked.size > 0) {
+                logger.warn(`Blocked imports: ${classification.blocked.size}`);
             }
-        }
 
-        console.log(chalk.green(`✓ Scanned ${totalFilesScanned} total files (including all dependencies)`));
+            // 4. Copy Local
+            logger.start('Copying Feature Files...');
+            await fs.ensureDir(outputDir);
+            const fileMap = new Map<string, string>();
 
-        // 3. Classify
-        console.log(chalk.yellow('\nPhase 3: Classifying Dependencies...'));
-        const classification = classifyImports(completeGraph, featureDir, config);
-        console.log(chalk.cyan(`   Local: ${classification.local.size}, Vendor: ${classification.vendor.size}, NPM: ${classification.npm.size}`));
+            await runConcurrent(Array.from(classification.local), 20, async (file) => {
+                const rel = path.relative(featureDir, file);
+                const dest = path.join(outputDir, rel);
+                await fs.copy(file, dest);
+                fileMap.set(file, dest);
+            });
+            logger.succeed(`Copied ${classification.local.size} files`);
 
-        if (classification.blocked.size > 0) {
-            console.log(chalk.red(`   ⚠️  Blocked: ${classification.blocked.size}`));
-        }
-
-        // 4. Copy Local Files
-        console.log(chalk.yellow('\nPhase 4: Copying Feature Files...'));
-        await fs.ensureDir(outputDir);
-        const fileMap = new Map<string, string>();
-
-        for (const file of classification.local) {
-            const rel = path.relative(featureDir, file);
-            const dest = path.join(outputDir, rel);
-            await fs.copy(file, dest);
-            fileMap.set(file, dest);
-        }
-        console.log(chalk.green(`✓ Copied ${classification.local.size} feature files`));
-
-        // 5. Vendor Shared
-        console.log(chalk.yellow('\nPhase 5: Vendoring Shared Dependencies...'));
-        const vendorRes = await vendorDependencies(classification.vendor, outputDir, config);
-        for (const [orig, dest] of vendorRes.pathMap) {
-            fileMap.set(orig, dest);
-        }
-        console.log(chalk.green(`✓ Vendored ${classification.vendor.size} shared files`));
-
-        // 6. Rewrite Imports
-        console.log(chalk.yellow('\nPhase 6: Rewriting Imports...'));
-        await rewriteImports(fileMap, config, outputDir);
-
-        // 7. Safety & Env vars
-        console.log(chalk.yellow('\nPhase 7: Safety Checks...'));
-        const allDestFiles = new Set(fileMap.values());
-        const envVars = await extractEnvVars(allDestFiles);
-        if (envVars.size > 0) {
-            console.log(chalk.cyan(`   Found ${envVars.size} environment variables`));
-        }
-
-        // 8. Validate
-        console.log(chalk.yellow('\nPhase 8: Validating Build...'));
-        const valRes = await validateBuild(outputDir);
-        if (!valRes.success) {
-            console.warn(chalk.yellow('⚠️  Verification Warning:'));
-            console.warn(chalk.gray(valRes.output));
-        } else {
-            console.log(chalk.green('✅ Verification Passed (TSC Clean)'));
-        }
-
-        // 8.5 Install Packages
-        if (!options.skipInstall) {
-            console.log(chalk.yellow('\nPhase 8.5: Installing NPM Packages...'));
-            const installRes = await installPackages(classification.npm, outputDir, projectRoot);
-            if (!installRes.success) {
-                console.warn(chalk.yellow('   ⚠️ Some packages may not have installed correctly'));
+            // 5. Vendor Shared
+            logger.start('Vendoring Shared Dependencies...');
+            const vendorRes = await vendorDependencies(classification.vendor, outputDir, projectConfig);
+            for (const [orig, dest] of vendorRes.pathMap) {
+                fileMap.set(orig, dest);
             }
-        } else {
-            console.log(chalk.gray('\nPhase 8.5: Skipping package installation (--skip-install)'));
-        }
+            logger.succeed(`Vendored ${classification.vendor.size} files`);
 
-        // 9. Report
-        console.log(chalk.yellow('\nPhase 9: Generating Report...'));
-        await generateReport(classification, envVars, outputDir);
+            // 6. Rewrite Imports
+            logger.start('Rewriting Imports...');
+            const newDeps = await rewriteImports(fileMap, projectConfig, outputDir);
+            newDeps.forEach(dep => classification.npm.add(dep));
+            logger.succeed(`Rewrote Imports (Added ${newDeps.length} new deps)`);
 
-        console.log(chalk.green(`\n✨ Migration Complete!`));
-        console.log(chalk.cyan(`📁 Output: ${outputDir}`));
-        console.log(chalk.cyan(`📊 Report: ${path.join(outputDir, 'MIGRATION_REPORT.md')}`));
-        console.log(chalk.gray(`\n💡 Next steps:`));
-        console.log(chalk.gray(`   1. Review the migration report`));
-        if (options.skipInstall) {
-            console.log(chalk.gray(`   2. Install NPM packages listed in the report`));
-            console.log(chalk.gray(`   3. Configure environment variables`));
-            console.log(chalk.gray(`   4. Test the extracted feature`));
-        } else {
-            console.log(chalk.gray(`   2. Configure environment variables`));
-            console.log(chalk.gray(`   3. Test the extracted feature`));
+            // 7. Safety
+            logger.start('Running Safety Checks...');
+            const allDestFiles = new Set(fileMap.values());
+            const envVars = await extractEnvVars(allDestFiles);
+            logger.succeed('Safety Checks Complete');
+
+            // 8. Validate
+            logger.start('Validating Build...');
+            const valRes = await validateBuild(outputDir);
+            if (!valRes.success) {
+                logger.warn('Validation Warning: TSC errors found');
+                logger.debug(valRes.output);
+            } else {
+                logger.succeed('Validation Passed');
+            }
+
+            // 9. Install Packages
+            // 9. Install Packages
+            if (!skipInstall) {
+                logger.start('Installing Packages...');
+                const installRes = await installPackages(classification.npm, outputDir, projectRoot);
+                if (installRes.success) {
+                    logger.succeed('Packages Installed');
+                } else {
+                    logger.warn('Package Installation had errors');
+                    installRes.errors.forEach(e => logger.debug(e));
+                }
+            } else {
+                logger.info('Skipping Package Install');
+            }
+
+            // 10. Report
+            logger.start('Generating Report...');
+            await generateReport(classification, envVars, outputDir);
+            logger.succeed('Report Generated');
+
+            console.log(chalk.green(`\n✨ Migration Complete!`));
+            console.log(chalk.cyan(`📁 Output: ${outputDir}`));
+            console.log(chalk.cyan(`📊 Report: ${path.join(outputDir, 'MIGRATION_REPORT.md')}`));
+
+        } catch (error: any) {
+            logger.fail(`Migration failed: ${error.message}`);
+            if (options.verbose) {
+                console.error(error);
+            }
+            process.exit(1);
         }
     });
 
