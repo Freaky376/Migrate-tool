@@ -21,7 +21,7 @@ import { runConcurrent } from './utils';
 const program = new Command();
 
 program
-    .name('migrate-feature')
+    .name('autolift')
     .description('Extract a self-contained microfrontend feature from a monorepo')
     .version('1.1.0');
 
@@ -54,8 +54,8 @@ program
     projectRoot: '${response.projectRoot}',
 };
 `;
-        await fs.writeFile('migrate.config.js', configContent);
-        console.log(chalk.green('✅ migrate.config.js created!'));
+        await fs.writeFile('autolift.config.js', configContent);
+        console.log(chalk.green('✅ autolift.config.js created!'));
     });
 
 program

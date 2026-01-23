@@ -8,7 +8,7 @@ export interface MigrateConfig {
 }
 
 export async function loadConfig(): Promise<MigrateConfig> {
-    const explorer = cosmiconfig('migrate');
+    const explorer = cosmiconfig('autolift');
     try {
         const result = await explorer.search();
         if (result && !result.isEmpty) {
