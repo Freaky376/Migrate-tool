@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs-extra';
 import chalk from 'chalk';
 import prompts from 'prompts';
+import figlet from 'figlet';
 
 import { analyzeProject } from './analyzeProject';
 import { buildImportGraph } from './buildImportGraph';
@@ -29,6 +30,7 @@ program
     .command('init')
     .description('Initialize a configuration file')
     .action(async () => {
+        console.log(chalk.blue(figlet.textSync('AUTOLIFT by jhon', { horizontalLayout: 'full' })));
         const response = await prompts([
             {
                 type: 'text',
@@ -47,6 +49,11 @@ program
                 initial: process.cwd()
             }
         ]);
+
+        if (!response.input || !response.output) {
+            console.log(chalk.red('✖ Operation cancelled.'));
+            return;
+        }
 
         const configContent = `module.exports = {
     input: '${response.input}',
@@ -67,6 +74,7 @@ program
     .option('--skip-install', 'Skip automatic NPM package installation')
     .option('--verbose', 'Show verbose output')
     .action(async (options) => {
+        console.log(chalk.blue(figlet.textSync('AUTOLIFT by jhon', { horizontalLayout: 'full' })));
         const logger = new Logger(options.verbose);
 
         // 1. Load Config
